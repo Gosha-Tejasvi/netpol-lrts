@@ -1,8 +1,0 @@
-pyyaml
-numpy
-pandas
-scikit-learn
-pytest
-# optional extras (not needed for the baseline pipeline):
-# xgboost
-# torch
