@@ -1,0 +1,79 @@
+name: label-probes-on-real-cni
+on:
+  workflow_dispatch:
+    inputs:
+      cni:
+        description: "CNI plugin"
+        type: choice
+        options: [calico, cilium, antrea]
+        default: calico
+      max_pairs_per_shard:
+        description: "limit pairs per shard (use 2 for a first test)"
+        default: "1000"
+env:
+  CALICO_VERSION: v3.28.2
+  CILIUM_VERSION: 1.16.3
+  ANTREA_VERSION: v2.1.0
+permissions:
+  contents: write
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt
+      - name: Ensure kind
+        run: |
+          kind version || { curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.24.0/kind-linux-amd64 && chmod +x kind && sudo mv kind /usr/local/bin/kind; }
+      - name: Create cluster (default CNI disabled)
+        run: kind create cluster --config live/kind-config.yaml --name lrts
+      - name: Install CNI
+        run: |
+          case "${{ inputs.cni }}" in
+            calico)
+              kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/tigera-operator.yaml
+              kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/custom-resources.yaml ;;
+            cilium)
+              helm repo add cilium https://helm.cilium.io && helm repo update
+              helm install cilium cilium/cilium --version ${CILIUM_VERSION} --namespace kube-system \
+                --set ipam.mode=cluster-pool --set ipam.operator.clusterPoolIPv4PodCIDRList=192.168.0.0/16 \
+                --set operator.replicas=1 ;;
+            antrea)
+              kubectl apply -f https://github.com/antrea-io/antrea/releases/download/${ANTREA_VERSION}/antrea.yml ;;
+          esac
+          kubectl wait --for=condition=Ready nodes --all --timeout=420s
+          kubectl get nodes -o wide
+      - name: Label probes
+        run: PYTHONPATH=. python -m lrts.labeler --pairs data/pairs --out out --cni ${{ inputs.cni }} --shard ${{ matrix.shard }}/4 --max-pairs ${{ inputs.max_pairs_per_shard }}
+      - name: Debug on failure
+        if: failure()
+        run: kubectl get pods -A -o wide || true; kubectl get netpol -A || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: labels-${{ inputs.cni }}-${{ matrix.shard }}
+          path: out/${{ inputs.cni }}/
+          if-no-files-found: ignore
+  commit:
+    needs: label
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: labels-${{ inputs.cni }}-*
+          merge-multiple: true
+          path: data/labels/${{ inputs.cni }}
+      - name: Commit labels
+        run: |
+          git config user.name "lrts-bot"; git config user.email "lrts-bot@users.noreply.github.com"
+          git add data/labels
+          git diff --cached --quiet || (git commit -m "data: probe labels for ${{ inputs.cni }}" && git pull --rebase && git push)
